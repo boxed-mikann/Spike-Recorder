@@ -2233,6 +2233,24 @@ void RecordingManager::advance(uint32_t samples) {
 				_devices[idx].sampleBuffers[chan].setPos(oldPos);
                 //std::cout<<"Set old position "<<oldPos<<"\n";
 			}
+            if(chan == 0){
+                static int dbg = 0;
+
+                dbg++;
+
+                if(dbg % 100 == 0)
+                {
+                    printf("sample =%d  count=%lu\n",
+                        channels[0][0],
+                        samplesRead/channum);
+                    Log::msg(
+                    "frames=%lu first=%d last=%d",
+                    samplesRead/channum,
+                    channels[0][0],
+                    channels[0][(samplesRead/channum)-1]
+                );
+                }
+            }
            // std::cout<<"Channel "<<chan<<"\n";
 			_devices[idx].sampleBuffers[chan].addData(channels[chan].data(), samplesRead/channum);
 		}
