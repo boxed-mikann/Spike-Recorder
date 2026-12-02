@@ -433,6 +433,19 @@ private:
 
     int deviceTypeUsedDuringRecordingOfCurrentFile = 0;
 
+    #if defined(_WIN32)
+    uintptr_t _udpSocketHandle = 0;
+    uint32_t _udpSequence = 0;
+
+    void sendUdpFrames(
+        std::vector<int16_t>* channels,
+        int channelCount,
+        int frameCount,
+        uint32_t sampleRate,
+        uint64_t firstSampleIndex,
+        uint8_t sourceType
+    );
+    #endif
 };
 
 } // namespace BackyardBrains

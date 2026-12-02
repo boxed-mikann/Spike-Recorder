@@ -1,26 +1,73 @@
+#if defined(_WIN32)
+    #ifndef WIN32_LEAN_AND_MEAN
+        #define WIN32_LEAN_AND_MEAN
+    #endif
+
+    #include <winsock2.h>
+    #include <ws2tcpip.h>
+#endif
+
 #include "RecordingManager.h"
 #include "BASSErrors.h"
 #include "SampleBuffer.h"
 #include "FileRecorder.h"
 #include "FileReadUtil.h"
 #include "Log.h"
+
 #include <sstream>
 #include <cstdlib>
 #include <SDL.h>
-
-
 
 #if defined(_WIN32)
     #include <unistd.h>
     #include <cmath>
     #include <windows.h>
 #endif
+
 #define BOARD_WITH_JOYSTICK 5
 #define FIRMWARE_PATH_FOR_STM32 "/firmwareUpdate.hex"
 #define HPF_HUMAN_SP_THRESHOLD 20
 #define LPF_HUMAN_SP_THRESHOLD 70
+
 namespace BackyardBrains {
 
+#if defined(_WIN32)
+
+enum UdpSourceType
+{
+    UDP_SOURCE_AUDIO  = 1,
+    UDP_SOURCE_SERIAL = 2,
+    UDP_SOURCE_HID    = 3,
+    UDP_SOURCE_FILE   = 4
+};
+
+enum UdpSampleFormat
+{
+    UDP_SAMPLE_INT16_LE = 1
+};
+
+#pragma pack(push, 1)
+struct UdpSignalHeader
+{
+    char magic[4];              // "BYB1"
+    uint8_t version;            // 1
+    uint8_t sourceType;         // audio/serial/HID/file
+    uint8_t channelCount;
+    uint8_t sampleFormat;       // signed int16 little-endian
+    uint32_t sampleRate;
+    uint32_t sequence;
+    uint64_t firstSampleIndex;
+    uint16_t frameCount;
+    uint16_t headerSize;
+};
+#pragma pack(pop)
+
+static_assert(
+    sizeof(UdpSignalHeader) == 28,
+    "Unexpected UDP header size"
+);
+
+#endif
 const int RecordingManager::INVALID_VIRTUAL_DEVICE_INDEX = -2;
 const int RecordingManager::DEFAULT_SAMPLE_RATE = 44100;
 
@@ -89,14 +136,230 @@ RecordingManager::RecordingManager() : _pos(0), _paused(false), _threshMode(fals
     _p300Active = false;
     _p300AudioStimulationActive = false;
 
+#if defined(_WIN32)
+    _udpSocketHandle = 0;
+
+    WSADATA wsa;
+    const int wsaResult = WSAStartup(MAKEWORD(2, 2), &wsa);
+
+    if(wsaResult != 0)
+    {
+        Log::msg("UDP WSAStartup failed: %d", wsaResult);
+    }
+    else
+    {
+        const SOCKET sock = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+
+        if(sock == INVALID_SOCKET)
+        {
+            Log::msg(
+                "UDP socket creation failed: %d",
+                WSAGetLastError()
+            );
+
+            WSACleanup();
+        }
+        else
+        {
+            _udpSocketHandle = static_cast<uintptr_t>(sock);
+
+            Log::msg(
+                "UDP initialized: socket=%llu destination=127.0.0.1:5000",
+                static_cast<unsigned long long>(_udpSocketHandle)
+            );
+        }
+    }
+#endif
+
 }
 
-RecordingManager::~RecordingManager() {
-	clear();
-	_player.stop();
-	BASS_Free();
-	Log::msg("libbass deinitialized.");
+RecordingManager::~RecordingManager()
+{
+#if defined(_WIN32)
+    if(_udpSocketHandle != 0)
+    {
+        const SOCKET sock =
+            static_cast<SOCKET>(_udpSocketHandle);
+
+        closesocket(sock);
+        _udpSocketHandle = 0;
+    }
+
+    WSACleanup();
+#endif
+
+    clear();
+    _player.stop();
+    BASS_Free();
+
+    Log::msg("libbass deinitialized.");
 }
+#if defined(_WIN32)
+
+void RecordingManager::sendUdpFrames(
+    std::vector<int16_t>* channels,
+    int channelCount,
+    int frameCount,
+    uint32_t sampleRate,
+    uint64_t firstSampleIndex,
+    uint8_t sourceType)
+{
+    if(_udpSocketHandle == 0)
+        return;
+
+    if(channels == NULL || channelCount <= 0 || frameCount <= 0)
+        return;
+
+    const SOCKET udpSocket =
+        static_cast<SOCKET>(_udpSocketHandle);
+
+    sockaddr_in destination;
+    memset(&destination, 0, sizeof(destination));
+
+    destination.sin_family = AF_INET;
+    destination.sin_port = htons(5000);
+
+    if(inet_pton(
+        AF_INET,
+        "127.0.0.1",
+        &destination.sin_addr) != 1)
+    {
+        return;
+    }
+
+    /*
+     * UDP fragmentationを避けるため、
+     * 1パケットのサンプル本体を約1024 bytes以下にする。
+     *
+     * 2chなら最大256 frames、
+     * 4chなら最大128 frames程度になる。
+     */
+    const int maxPayloadBytes = 1024;
+
+    int maxFramesPerPacket =
+        maxPayloadBytes /
+        (channelCount * static_cast<int>(sizeof(int16_t)));
+
+    if(maxFramesPerPacket < 1)
+        maxFramesPerPacket = 1;
+
+    int frameOffset = 0;
+
+    while(frameOffset < frameCount)
+    {
+        int framesInThisPacket =
+            frameCount - frameOffset;
+
+        if(framesInThisPacket > maxFramesPerPacket)
+            framesInThisPacket = maxFramesPerPacket;
+
+        UdpSignalHeader header;
+
+        header.magic[0] = 'B';
+        header.magic[1] = 'Y';
+        header.magic[2] = 'B';
+        header.magic[3] = '1';
+
+        header.version = 1;
+        header.sourceType = sourceType;
+        header.channelCount =
+            static_cast<uint8_t>(channelCount);
+        header.sampleFormat = UDP_SAMPLE_INT16_LE;
+        header.sampleRate = sampleRate;
+        header.sequence = _udpSequence++;
+        header.firstSampleIndex =
+            firstSampleIndex +
+            static_cast<uint64_t>(frameOffset);
+        header.frameCount =
+            static_cast<uint16_t>(framesInThisPacket);
+        header.headerSize =
+            static_cast<uint16_t>(
+                sizeof(UdpSignalHeader)
+            );
+
+        const int sampleCount =
+            framesInThisPacket * channelCount;
+
+        const int payloadBytes =
+            sampleCount *
+            static_cast<int>(sizeof(int16_t));
+
+        const int packetBytes =
+            static_cast<int>(sizeof(UdpSignalHeader)) +
+            payloadBytes;
+
+        std::vector<uint8_t> packet(packetBytes);
+
+        memcpy(
+            packet.data(),
+            &header,
+            sizeof(UdpSignalHeader)
+        );
+
+        int16_t* outputSamples =
+            reinterpret_cast<int16_t*>(
+                packet.data() +
+                sizeof(UdpSignalHeader)
+            );
+
+        /*
+         * channels[ch][frame] の非インターリーブ配列を、
+         *
+         * frame0-ch0, frame0-ch1,
+         * frame1-ch0, frame1-ch1...
+         *
+         * の順番へ変換する。
+         */
+        int outputIndex = 0;
+
+        for(int frame = 0;
+            frame < framesInThisPacket;
+            frame++)
+        {
+            for(int channel = 0;
+                channel < channelCount;
+                channel++)
+            {
+                outputSamples[outputIndex++] =
+                    channels[channel][
+                        frameOffset + frame
+                    ];
+            }
+        }
+
+        const int sent = sendto(
+            udpSocket,
+            reinterpret_cast<const char*>(
+                packet.data()
+            ),
+            packetBytes,
+            0,
+            reinterpret_cast<const sockaddr*>(
+                &destination
+            ),
+            sizeof(destination)
+        );
+
+        if(sent == SOCKET_ERROR)
+        {
+            static int errorLogCounter = 0;
+
+            if((errorLogCounter++ % 100) == 0)
+            {
+                Log::msg(
+                    "UDP send failed: error=%d",
+                    WSAGetLastError()
+                );
+            }
+
+            return;
+        }
+
+        frameOffset += framesInThisPacket;
+    }
+}
+
+#endif
 
 void RecordingManager::setCalibrationCoeficient(float newCalibrationCoeficient)
 {
@@ -1701,9 +1964,86 @@ void RecordingManager::advanceSerialMode(uint32_t samples)
 	            _devices.begin()->sampleBuffers[chan].setPos(_pos);
 	        }
 	        //Here we add data to Sample buffer !!!!!
+            #if defined(_WIN32)
+            if(chan == 0 && _udpSocketHandle != 0 && samplesRead > 0)
+            {
+                const SOCKET sock =
+                    static_cast<SOCKET>(_udpSocketHandle);
+
+                sockaddr_in destination;
+                memset(&destination, 0, sizeof(destination));
+
+                destination.sin_family = AF_INET;
+                destination.sin_port = htons(5000);
+
+                const int addressResult = inet_pton(
+                    AF_INET,
+                    "127.0.0.1",
+                    &destination.sin_addr
+                );
+
+                if(addressResult == 1)
+                {
+                    const int byteCount =
+                        samplesRead * static_cast<int>(sizeof(int16_t));
+
+                    const int sent = sendto(
+                        sock,
+                        reinterpret_cast<const char*>(
+                            channels[0].data()
+                        ),
+                        byteCount,
+                        0,
+                        reinterpret_cast<const sockaddr*>(
+                            &destination
+                        ),
+                        sizeof(destination)
+                    );
+
+                    if(sent == SOCKET_ERROR)
+                    {
+                        static int serialErrorLogCounter = 0;
+
+                        if((serialErrorLogCounter++ % 100) == 0)
+                        {
+                            Log::msg(
+                                "Serial UDP send failed: error=%d samples=%d bytes=%d",
+                                WSAGetLastError(),
+                                samplesRead,
+                                byteCount
+                            );
+                        }
+                    }
+                    else
+                    {
+                        static int serialSuccessLogCounter = 0;
+
+                        if((serialSuccessLogCounter++ % 100) == 0)
+                        {
+                            Log::msg(
+                                "Serial UDP sent=%d bytes samples=%d",
+                                sent,
+                                samplesRead
+                            );
+                        }
+                    }
+                }
+            }
+            #endif
+
 	        //copy data from temporary de-inrleaved data buffer to permanent buffer
 	        _devices.begin()->sampleBuffers[chan].addData(channels[chan].data(), samplesRead);
 	    }
+        #if defined(_WIN32)
+        sendUdpFrames(
+            channels,
+            channum,
+            samplesRead,
+            static_cast<uint32_t>(_sampleRate),
+            static_cast<uint64_t>(_pos),
+            UDP_SOURCE_SERIAL
+        );
+        #endif
         if(triggerd)
             triggered.emit();
 
@@ -1944,6 +2284,16 @@ void RecordingManager::advanceHidMode(uint32_t samples)
             //copy data from temporary de-inrleaved data buffer to permanent buffer
             _devices.begin()->sampleBuffers[chan].addData(channels[chan].data(), samplesRead);
         }
+    #if defined(_WIN32)
+    sendUdpFrames(
+        channels,
+        channum,
+        samplesRead,
+        static_cast<uint32_t>(_sampleRate),
+        static_cast<uint64_t>(_pos),
+        UDP_SOURCE_HID
+    );
+    #endif
 	if(triggerd)
 		triggered.emit();
 
@@ -2233,27 +2583,21 @@ void RecordingManager::advance(uint32_t samples) {
 				_devices[idx].sampleBuffers[chan].setPos(oldPos);
                 //std::cout<<"Set old position "<<oldPos<<"\n";
 			}
-            if(chan == 0){
-                static int dbg = 0;
-
-                dbg++;
-
-                if(dbg % 100 == 0)
-                {
-                    printf("sample =%d  count=%lu\n",
-                        channels[0][0],
-                        samplesRead/channum);
-                    Log::msg(
-                    "frames=%lu first=%d last=%d",
-                    samplesRead/channum,
-                    channels[0][0],
-                    channels[0][(samplesRead/channum)-1]
-                );
-                }
-            }
            // std::cout<<"Channel "<<chan<<"\n";
 			_devices[idx].sampleBuffers[chan].addData(channels[chan].data(), samplesRead/channum);
 		}
+
+        #if defined(_WIN32)
+        sendUdpFrames(
+            channels,
+            channum,
+            static_cast<int>(samplesRead/channum),
+            static_cast<uint32_t>(_sampleRate),
+            static_cast<uint64_t>(oldPos),
+            UDP_SOURCE_AUDIO
+        );
+        #endif
+
 
 		if(triggerd)
 			triggered.emit();
